@@ -1,0 +1,453 @@
+--==================================================
+-- 🔥 YUPITACTICO HUB V1 • VERSIÓN UNIFICADA FINAL
+-- ✅ Anti-TP Nativo (Humanoid:MoveTo)
+-- ✅ Velocidad ajustable en tiempo real
+-- ✅ Esquiva inteligente de obstáculos
+-- ✅ Auto Farm: Buy + Equip + Plant
+-- ✅ Ruta segura • Sin bugs al morir
+--==================================================
+
+-- 🛡️ CARGA SEGURA DE RAYFIELD
+local ok, Rayfield = pcall(function()
+    return loadstring(game:HttpGet("https://raw.githubusercontent.com/SiriusSoftwareLtd/Rayfield/main/source.lua", true))()
+end)
+if not ok or not Rayfield then
+    warn("❌ Error al cargar Rayfield")
+    return
+end
+
+-- SERVICIOS
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+local RunService = game:GetService("RunService")
+local Players = game:GetService("Players")
+local VirtualUser = game:GetService("VirtualUser")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local LP = Players.LocalPlayer
+
+-- 📁 VARIABLES GENERALES
+local RutaArchivo = "YupitacticoV1_Rutas.json"
+local PosicionesOriginales = {}
+local RutaVisual = {}
+local PuntoActual = 1
+local playing = false
+
+-- ⚡ VELOCIDADES
+local VelocidadRuta = 15
+local VelocidadPersonaje = 16
+local flyMode = false
+local antiAFK = false
+
+-- 🌱 VARIABLES AUTO FARM
+local autoBuyActive = false
+local autoEquipActive = false
+local autoPlantActive = false
+local buyInterval = 5
+local plantInterval = 0.5
+local ITEM_SEEDS = "Sunflower Seeds"
+local ITEM_SOIL = "Regular Soil"
+local priorityItem = "Sunflower Seeds" 
+local secondaryItem = "Regular Soil"
+local plantType = "both"
+
+-- ♻️ REANUDAR AL REVIVIR
+LP.CharacterAdded:Connect(function()
+    task.wait(1.2)
+    if playing then
+        Rayfield:Notify({Title="♻️ REANUDADO", Content="Movimiento Nativo Activado", Duration=2})
+    end
+end)
+
+-- 🛡️ ESQUIVA INTELIGENTE DE OBSTÁCULOS
+local function ObtenerPosicionSegura(posicionObjetivo)
+    local char = LP.Character
+    if not char or not char:FindFirstChild("HumanoidRootPart") then return posicionObjetivo end
+    local root = char.HumanoidRootPart
+
+    local dir = (posicionObjetivo - root.Position).Unit
+    local params = RaycastParams.new()
+    params.FilterDescendantsInstances = {char}
+    params.FilterType = Enum.RaycastFilterType.Exclude
+
+    local rayo = workspace:Raycast(root.Position, dir * 4, params)
+    
+    if rayo and rayo.Instance then
+        local normal = rayo.Normal
+        local direccionEsquive = Vector3.new(-normal.Z, 0, normal.X) 
+        
+        for _, lado in ipairs({1, -1}) do
+            local posAlternativa = posicionObjetivo + (direccionEsquive * 3.5 * lado)
+            local rayoTecho = workspace:Raycast(posAlternativa + Vector3.new(0, 2, 0), Vector3.new(0, 4, 0), params)
+            if not rayoTecho then
+                return posAlternativa
+            end
+        end
+    end
+    return posicionObjetivo
+end
+
+-- 🎨 PUNTOS VISUALES (Color/Tamaño cambian con velocidad)
+local function LimpiarPuntos()
+    for _,p in pairs(RutaVisual) do if p then p:Destroy() end end
+    table.clear(RutaVisual)
+end
+
+local function MostrarRuta()
+    LimpiarPuntos()
+    for _,cf in ipairs(PosicionesOriginales) do
+        local tam = math.clamp(0.7 + (VelocidadRuta/18), 0.5, 2.5)
+        local r = math.clamp(VelocidadRuta*6, 0, 255)
+        local g = math.clamp(255 - (VelocidadRuta*4), 80, 255)
+
+        local punto = Instance.new("Part")
+        punto.Shape = Enum.PartType.Cylinder
+        punto.Size = Vector3.new(tam, 0.2, tam)
+        punto.Orientation = Vector3.new(90,0,0)
+        punto.Material = Enum.Material.Neon
+        punto.Color = Color3.fromRGB(r, g, 50)
+        punto.Anchored = true
+        punto.CanCollide = false
+        punto.Transparency = 0.15
+        punto.Position = Vector3.new(cf.Position.X, 0.1, cf.Position.Z)
+        punto.Parent = workspace
+        RutaVisual[#RutaVisual+1] = punto
+    end
+end
+
+-- 💾 GESTIÓN DE RUTAS
+local function GuardarRuta()
+    if not writefile then return end
+    local lista = {}
+    for _,cf in ipairs(PosicionesOriginales) do
+        lista[#lista+1] = {X=cf.X, Y=cf.Y, Z=cf.Z}
+    end
+    writefile(RutaArchivo, HttpService:JSONEncode(lista))
+    Rayfield:Notify({Title="💾 GUARDADO", Content="Ruta guardada", Duration=2})
+end
+
+local function CargarRuta()
+    if not (readfile and isfile and isfile(RutaArchivo)) then return end
+    local datos = HttpService:JSONDecode(readfile(RutaArchivo))
+    PosicionesOriginales = {}
+    for _,pt in ipairs(datos) do
+        table.insert(PosicionesOriginales, CFrame.new(pt.X, pt.Y, pt.Z))
+    end
+    MostrarRuta()
+    Rayfield:Notify({Title="📂 CARGADO", Content=#PosicionesOriginales.." puntos", Duration=2})
+end
+
+local function BorrarRuta()
+    PosicionesOriginales = {}
+    LimpiarPuntos()
+    PuntoActual = 1
+    if delfile and isfile(RutaArchivo) then delfile(RutaArchivo) end
+    Rayfield:Notify({Title="🗑 BORRADO", Duration=2})
+end
+
+-- ==================================================
+-- 🌱 FUNCIONES AUTO FARM
+-- ==================================================
+
+local function findAndClickItem(guiParent, itemName)
+    for _, descendant in ipairs(guiParent:GetDescendants()) do
+        if descendant:IsA("TextButton") or descendant:IsA("ImageButton") then
+            if descendant.Name:find(itemName) or (descendant:FindFirstChild("TextLabel") and descendant.TextLabel.Text:find(itemName)) then
+                pcall(function() descendant:Activate() end)
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function performBuyCycle()
+    if not autoBuyActive then return end
+    local playerGui = LP:WaitForChild("PlayerGui", 5)
+    if not playerGui then return end
+
+    local shopGui = playerGui:FindFirstChild("Shop") 
+                 or playerGui:FindFirstChild("Store") 
+                 or playerGui:FindFirstChild("Marketplace")
+    
+    if not shopGui then
+        for _, gui in ipairs(playerGui:GetChildren()) do
+            if gui:IsA("ScreenGui") and gui.Enabled and gui.Name:lower():find("shop") then
+                shopGui = gui; break
+            end
+        end
+    end
+
+    if shopGui then
+        findAndClickItem(shopGui, ITEM_SEEDS)
+        task.wait(0.3)
+        findAndClickItem(shopGui, ITEM_SOIL)
+    else
+        VirtualInputManager:SendKeyEvent(true, "B", false, game)
+        task.wait(0.2)
+        VirtualInputManager:SendKeyEvent(false, "B", false, game)
+    end
+end
+
+local function equipItem(itemName)
+    local char = LP.Character
+    local backpack = LP:FindFirstChild("Backpack")
+    if not char or not backpack then return false end
+    
+    local tool = backpack:FindFirstChild(itemName)
+    if tool and tool:IsA("Tool") then
+        tool.Parent = char
+        return true
+    end
+    return false
+end
+
+local function autoEquipLoop()
+    while autoEquipActive do
+        task.wait(0.5)
+        local char = LP.Character
+        if not char then continue end
+        
+        local currentTool = char:FindFirstChildOfClass("Tool")
+        local currentName = currentTool and currentTool.Name or ""
+        
+        if currentName ~= priorityItem then
+            if not equipItem(priorityItem) then
+                if currentName ~= secondaryItem then
+                    equipItem(secondaryItem)
+                end
+            end
+        end
+    end
+end
+
+local function performPlant()
+    if not autoPlantActive then return end
+    local char = LP.Character
+    if not char then return end
+    
+    local tool = char:FindFirstChildOfClass("Tool")
+    if not tool then return end
+    
+    local toolName = tool.Name
+    local shouldPlant = false
+    
+    if plantType == "seeds" and toolName:find("Seeds") then shouldPlant = true
+    elseif plantType == "soil" and toolName:find("Soil") then shouldPlant = true
+    elseif plantType == "both" then shouldPlant = true end
+    
+    if shouldPlant then
+        local mouse = LP:GetMouse()
+        local screenPos = workspace.CurrentCamera:WorldToScreenPoint(mouse.Hit.Position)
+        VirtualInputManager:SendMouseButtonEvent(screenPos.X, screenPos.Y, 0, true, game, 1)
+        task.wait(0.05)
+        VirtualInputManager:SendMouseButtonEvent(screenPos.X, screenPos.Y, 0, false, game, 1)
+    end
+end
+
+-- ==================================================
+-- 🪟 INTERFAZ
+-- ==================================================
+
+local Window = Rayfield:CreateWindow({
+    Name = "🔥 YUPITACTICO HUB V1",
+    LoadingTitle = "Yupitactico Hub",
+    LoadingSubtitle = "PvP & Farm",
+    ConfigurationSaving = {Enabled = true, FolderName = "YupitacticoHub", FileName = "Config"}
+})
+
+local Tab = Window:CreateTab("📍 Ruta", 4483362458)
+local TabFarm = Window:CreateTab("🌱 Auto Farm", 4483362458)
+
+-- 📍 PESTAÑA RUTA
+Tab:CreateSection("⚙️ Velocidad")
+Tab:CreateSlider({
+    Name = "⚡ Velocidad de Ruta",
+    Range = {1, 60},
+    Increment = 1,
+    CurrentValue = VelocidadRuta,
+    Callback = function(NuevaVelocidad)
+        VelocidadRuta = NuevaVelocidad
+        MostrarRuta()
+        Rayfield:Notify({Title="⚡ VELOCIDAD", Content=NuevaVelocidad.." u/s", Duration=1.5})
+    end
+})
+Tab:CreateSlider({
+    Name = "🏃 Velocidad Personaje",
+    Range = {10, 50},
+    CurrentValue = VelocidadPersonaje,
+    Callback = function(v) VelocidadPersonaje = v end
+})
+
+Tab:CreateSection("🎥 Grabación")
+Tab:CreateToggle({Name = "🎥 Grabar Ruta", CurrentValue = false, Callback = function(v)
+    if v then PosicionesOriginales = {}; LimpiarPuntos(); PuntoActual = 1 end
+    task.spawn(function()
+        while v do
+            task.wait(0.3)
+            local c = LP.Character
+            if c and c:FindFirstChild("HumanoidRootPart") then
+                table.insert(PosicionesOriginales, c.HumanoidRootPart.CFrame)
+            end
+        end
+        MostrarRuta()
+    end)
+end})
+
+Tab:CreateSection("🛸 Movimiento")
+Tab:CreateToggle({Name = "🛸 Modo Vuelo", CurrentValue = false, Callback = function(v) flyMode = v end})
+
+Tab:CreateToggle({
+    Name = "🔁 INICIAR RUTA",
+    CurrentValue = false,
+    Callback = function(v)
+        playing = v
+        PuntoActual = math.max(PuntoActual, 1)
+        if playing then
+            Rayfield:Notify({Title="✅ RUTA INICIADA", Content="Anti-TP activo", Duration=2})
+            task.spawn(function()
+                while playing do
+                    if #PosicionesOriginales == 0 then
+                        Rayfield:Notify({Title="⚠️ AVISO", Content="Graba una ruta primero", Duration=3})
+                        playing = false
+                        break
+                    end
+                    MostrarRuta()
+
+                    for i = PuntoActual, #PosicionesOriginales do
+                        PuntoActual = i
+                        if not playing then break end
+
+                        local c = LP.Character
+                        while not (c and c:FindFirstChild("HumanoidRootPart") and c:FindFirstChild("Humanoid")) and playing do
+                            task.wait(0.2)
+                            c = LP.Character
+                        end
+                        if not playing then break end
+
+                        local root = c.HumanoidRootPart
+                        local humanoid = c.Humanoid
+                        local finPos = PosicionesOriginales[i].Position
+                        
+                        if flyMode then finPos += Vector3.new(0, 1.5, 0) end
+
+                        local posSegura = ObtenerPosicionSegura(finPos)
+                        
+                        local oldSpeed = humanoid.WalkSpeed
+                        humanoid.WalkSpeed = VelocidadRuta + 5 
+                        humanoid.JumpPower = 55
+
+                        humanoid:MoveTo(posSegura)
+                        local llego = humanoid.MoveToFinished:Wait(4)
+                        
+                        if not llego then
+                            humanoid.Jump = true
+                            task.wait(0.3)
+                            humanoid:MoveTo(posSegura)
+                            humanoid.MoveToFinished:Wait(3)
+                        end
+
+                        if RutaVisual[i] then RutaVisual[i]:Destroy() end
+                    end
+
+                    PuntoActual = 1
+                    task.wait(0.1)
+                end
+            end)
+        end
+    end
+})
+
+Tab:CreateSection("💾 Archivos")
+Tab:CreateButton({Name = "💾 Guardar Ruta", Callback = GuardarRuta})
+Tab:CreateButton({Name = "📂 Cargar Ruta", Callback = CargarRuta})
+Tab:CreateButton({Name = "🗑 Borrar Ruta", Callback = BorrarRuta})
+
+Tab:CreateToggle({Name = "🛡️ Anti‑AFK", CurrentValue = false, Callback = function(v)
+    antiAFK = v; if antiAFK then LP.Idled:Connect(function()
+        if antiAFK then
+            VirtualUser:Button2Down(Vector2.zero, workspace.CurrentCamera.CFrame)
+            task.wait(1)
+            VirtualUser:Button2Up(Vector2.zero, workspace.CurrentCamera.CFrame)
+        end
+    end) end
+end})
+
+-- 🌱 PESTAÑA AUTO FARM
+TabFarm:CreateSection("🛒 Auto Compra")
+TabFarm:CreateToggle({
+    Name = "🌻 Auto Buy (Seeds + Soil)",
+    CurrentValue = false,
+    Callback = function(v)
+        autoBuyActive = v
+        if autoBuyActive then
+            task.spawn(function()
+                while autoBuyActive do
+                    performBuyCycle()
+                    task.wait(buyInterval)
+                end
+            end)
+        end
+    end
+})
+TabFarm:CreateSlider({
+    Name = "⏱️ Intervalo Compra (s)",
+    Range = {1, 30},
+    Increment = 1,
+    CurrentValue = buyInterval,
+    Callback = function(v) buyInterval = v end
+})
+
+TabFarm:CreateSection("🎒 Auto Equipar")
+TabFarm:CreateToggle({
+    Name = "🎒 Auto Equip Items",
+    CurrentValue = false,
+    Callback = function(v)
+        autoEquipActive = v
+        if autoEquipActive then task.spawn(autoEquipLoop) end
+    end
+})
+TabFarm:CreateDropdown({
+    Name = "⚡ Prioridad de Equipo",
+    Options = {"Sunflower Seeds", "Regular Soil"},
+    CurrentOption = {"Sunflower Seeds"},
+    MultipleOptions = false,
+    Callback = function(selected)
+        priorityItem = selected[1]
+        secondaryItem = (priorityItem == "Sunflower Seeds") and "Regular Soil" or "Sunflower Seeds"
+    end
+})
+
+TabFarm:CreateSection("🌱 Auto Plantar")
+TabFarm:CreateToggle({
+    Name = "🌱 Auto Plant",
+    CurrentValue = false,
+    Callback = function(v)
+        autoPlantActive = v
+        if autoPlantActive then
+            task.spawn(function()
+                while autoPlantActive do
+                    performPlant()
+                    task.wait(plantInterval)
+                end
+            end)
+        end
+    end
+})
+TabFarm:CreateSlider({
+    Name = "⚡ Velocidad Plantado",
+    Range = {0.1, 2},
+    Increment = 0.1,
+    CurrentValue = plantInterval,
+    Callback = function(v) plantInterval = v end
+})
+TabFarm:CreateDropdown({
+    Name = "🎯 Tipo de Plantado",
+    Options = {"seeds", "soil", "both"},
+    CurrentOption = {"both"},
+    MultipleOptions = false,
+    Callback = function(selected) plantType = selected[1] end
+})
+
+-- INICIO
+task.spawn(function() task.wait(2); CargarRuta() end)
+print("✅ YUPITACTICO HUB V1 CARGADO • ANTI-TP NATIVO + AUTO FARM 🚀")
